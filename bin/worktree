@@ -7,6 +7,10 @@ require "shellwords"
 require "json"
 require "set"
 
+BASE_PORT = 3001
+SERVER_LOG = "log/dev_server.log"
+SERVER_PID = "tmp/pids/dev_server.pid"
+
 def git_root
   @git_root ||= `git rev-parse --show-toplevel`.strip
 end
@@ -80,12 +84,42 @@ def find_worktree(name)
   end
 end
 
+def env_local_port(path)
+  env_file = File.join(path, ".env.local")
+  return nil unless File.exist?(env_file)
+  File.read(env_file).match(/^PORT=(\d+)/)&.captures&.first&.to_i
+end
+
 def load_session
   return nil unless File.exist?(".worktree-session.json")
   JSON.parse(File.read(".worktree-session.json"))
 rescue => e
   warn "Error loading session: #{e.message}"
   nil
+end
+
+def next_free_port
+  used = worktrees.filter_map { |wt| env_local_port(wt[:path]) }.to_set
+  port = BASE_PORT
+  port += 1 while used.include?(port)
+  port
+end
+
+def server_pid(wt_path)
+  pid_file = File.join(wt_path, SERVER_PID)
+  return nil unless File.exist?(pid_file)
+  pid_file_content = File.read(pid_file).strip
+  return nil if pid_file_content.empty?
+  pid_file_content.to_i
+end
+
+def server_running?(wt_path)
+  pid = server_pid(wt_path)
+  return false unless pid
+  Process.kill(0, pid)
+  true
+rescue Errno::ESRCH, Errno::EPERM
+  false
 end
 
 TEST_FIRST_HILL_PROTOCOL = <<~MD
@@ -179,6 +213,10 @@ def cmd_prepare(args)
   is_pr = args.delete("--pr")
   is_issue = args.delete("--issue")
   test_first_arg = args.delete("--test-first")
+  append_context_file = if (idx = args.index("--append-context-file"))
+    args.delete_at(idx)
+    args.delete_at(idx)
+  end
 
   type = is_pr ? "pr" : (is_issue ? "issue" : nil)
 
@@ -246,7 +284,23 @@ def cmd_prepare(args)
   File.write(File.join(wt_path, ".worktree-session.json"), JSON.pretty_generate(session))
   File.write(File.join(wt_path, "pr_context.md"), build_pr_context(type, info, test_first: test_first))
 
+  if append_context_file && File.exist?(append_context_file)
+    File.open(File.join(wt_path, "pr_context.md"), "a") { |f| f.write(File.read(append_context_file)) }
+  end
+
   puts JSON.pretty_generate(session.merge(info: info))
+end
+
+# pi has no built-in plan mode: the plan-mode extension registers a --plan
+# flag (read-only bash allowlist + plan approval flow). Without the extension,
+# --plan is an unknown flag and pi's arg parser would swallow the prompt as
+# its value — so fall back to excluding pi's mutating built-in tools (edit and
+# write), which is the plan-mode equivalent of claude's --permission-mode plan.
+def pi_plan_mode_args
+  @pi_plan_mode_args ||= begin
+    help, status = Open3.capture2("pi --help")
+    status.success? && help =~ /^\s+--plan\s/ ? "--plan" : "--exclude-tools edit,write"
+  end
 end
 
 def cmd_harness(args)
@@ -264,7 +318,9 @@ def cmd_harness(args)
     window_name_override = args.delete_at(idx)
   end
 
+  use_claude = args.delete("--claude")
   use_gemini = args.delete("--gemini")
+  args.delete("--pi") # pi is the default harness; flag accepted for explicitness
   fresh_window = args.delete("--fresh")
 
   id = args.shift
@@ -290,7 +346,7 @@ def cmd_harness(args)
     id = session["number"] if session
   end
 
-  abort "Usage: bin/worktree harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--gemini]" unless session
+  abort "Usage: bin/worktree harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--pi|--claude|--gemini]" unless session
 
   wt_path        = session["worktree_path"]
   tmux_target    = session["tmux_target"] || session["tmux_window"]
@@ -322,13 +378,18 @@ def cmd_harness(args)
 
   # Write launcher script — avoids shell-quoting layers when passing prompt through tmux send-keys
   launcher = "/tmp/harness-#{remote_control}.sh"
-  if use_gemini
+  if use_claude
+    cmd_str = "exec claude --remote-control #{Shellwords.escape(remote_control)}"
+    cmd_str += " --permission-mode plan" if type == "issue"
+    cmd_str += " \"$(< #{Shellwords.escape(prompt_file)})\""
+  elsif use_gemini
     cmd_str = "exec gemini --skip-trust"
     cmd_str += " --approval-mode plan" if type == "issue"
     cmd_str += " --prompt-interactive \"$(< #{Shellwords.escape(prompt_file)})\""
   else
-    cmd_str = "exec claude --remote-control #{Shellwords.escape(remote_control)}"
-    cmd_str += " --permission-mode plan" if type == "issue"
+    # pi has no --remote-control flag; remote_control stays for claude launches.
+    cmd_str = "exec pi"
+    cmd_str += " #{pi_plan_mode_args}" if type == "issue"
     cmd_str += " \"$(< #{Shellwords.escape(prompt_file)})\""
   end
   File.write(launcher, "#!/usr/bin/env bash\n#{cmd_str}\n")
@@ -438,6 +499,8 @@ def cmd_add(args)
   wt_path = args.shift || File.expand_path("../../#{app_name}_#{branch}", main_worktree_path)
   wt_path = File.expand_path(wt_path)
 
+  port = next_free_port
+
   existing_branches, = Open3.capture2("git branch --list #{branch}")
   remote_branches, = Open3.capture2("git branch -r --list origin/#{branch}")
 
@@ -452,8 +515,12 @@ def cmd_add(args)
   puts "→ #{git_cmd.join(" ")}"
   system(*git_cmd) || abort("git worktree add failed")
 
-  puts "→ Running bin/setup in #{wt_path}"
-  system("cd #{wt_path.shellescape} && bin/setup") ||
+  env_local = File.join(wt_path, ".env.local")
+  File.write(env_local, "PORT=#{port}\n")
+  puts "→ Wrote #{env_local} (PORT=#{port})"
+
+  puts "→ Running bin/setup --skip-server in #{wt_path}"
+  system("cd #{wt_path.shellescape} && bin/setup --skip-server") ||
     warn("  Warning: bin/setup exited non-zero")
 
   if parent_branch
@@ -468,6 +535,8 @@ def cmd_add(args)
   puts
   puts "Worktree ready:"
   puts "  Path:   #{wt_path}"
+  puts "  Port:   #{port}"
+  puts "  Server: bin/worktree server #{branch}"
   puts "  Shell:  eval \"$(bin/worktree cd #{branch})\""
 end
 
@@ -503,6 +572,79 @@ def cmd_cd(args)
   puts "cd #{wt[:path]}"
 end
 
+def cmd_server(args)
+  name = args.shift
+  if !name && (session = load_session)
+    name = File.basename(session["worktree_path"])
+  end
+  abort "Usage: bin/worktree server [name]" unless name
+  wt = find_worktree(name) || abort("No worktree found for '#{name}'")
+  wt_path = wt[:path]
+
+  if server_running?(wt_path)
+    port = env_local_port(wt_path) || "unknown"
+    abort "Server already running for '#{name}' on port #{port} (PID #{server_pid(wt_path)})"
+  end
+
+  FileUtils.mkdir_p(File.join(wt_path, "log"))
+  FileUtils.mkdir_p(File.join(wt_path, "tmp/pids"))
+
+  log_path = File.join(wt_path, SERVER_LOG)
+  pid_file = File.join(wt_path, SERVER_PID)
+  port = env_local_port(wt_path) || 3000
+
+  pid = spawn(
+    {"PORT" => port.to_s},
+    "bin/dev",
+    chdir: wt_path,
+    out: [log_path, "a"],
+    err: [log_path, "a"],
+    pgroup: true
+  )
+  Process.detach(pid)
+  File.write(pid_file, pid.to_s)
+
+  puts "Started server for '#{name}' (PID #{pid})"
+  puts "  Port: #{port}"
+  puts "  Log:  #{log_path}"
+  puts "  Logs: bin/worktree logs #{name}"
+end
+
+def cmd_logs(args)
+  name = args.shift
+  if !name && (session = load_session)
+    name = File.basename(session["worktree_path"])
+  end
+  abort "Usage: bin/worktree logs [name]" unless name
+  wt = find_worktree(name) || abort("No worktree found for '#{name}'")
+  log_path = File.join(wt[:path], SERVER_LOG)
+  abort "No log file at #{log_path}" unless File.exist?(log_path)
+  exec "tail", "-f", log_path
+end
+
+def cmd_stop(args)
+  name = args.shift
+  if !name && (session = load_session)
+    name = File.basename(session["worktree_path"])
+  end
+  abort "Usage: bin/worktree stop [name]" unless name
+  wt = find_worktree(name) || abort("No worktree found for '#{name}'")
+  wt_path = wt[:path]
+
+  pid = server_pid(wt_path)
+  if pid && server_running?(wt_path)
+    puts "→ Stopping server (PID #{pid})"
+    Process.kill("TERM", -Process.getpgid(pid))
+    sleep 1
+  else
+    puts "No running server found for '#{name}'"
+  end
+
+  pid_file = File.join(wt_path, SERVER_PID)
+  File.delete(pid_file) if File.exist?(pid_file)
+  puts "Done."
+end
+
 def cmd_down(args)
   name = args.shift
   if !name && (session = load_session)
@@ -511,6 +653,14 @@ def cmd_down(args)
   abort "Usage: bin/worktree down [name]" unless name
   wt = find_worktree(name) || abort("No worktree found for '#{name}'")
   wt_path = wt[:path]
+
+  if (pid = server_pid(wt_path)) && server_running?(wt_path)
+    puts "→ Stopping server (PID #{pid})"
+    Process.kill("TERM", -Process.getpgid(pid))
+    sleep 1
+  end
+  pid_file = File.join(wt_path, SERVER_PID)
+  File.delete(pid_file) if File.exist?(pid_file)
 
   puts "→ git worktree remove #{wt_path}"
   out, err, status = Open3.capture3("git -C #{git_root.shellescape} worktree remove --force #{wt_path.shellescape}")
@@ -573,11 +723,13 @@ end
 
 def cmd_list(_args)
   wts = worktrees
-  puts "%-30s %s" % ["BRANCH", "PATH"]
+  puts "%-30s %-20s %-6s %s" % ["BRANCH", "PATH", "PORT", "SERVER"]
   wts.each do |wt|
     branch = wt[:branch] || "(detached)"
     path = wt[:path]
-    puts "%-30s %s" % [branch, File.basename(path)]
+    port = env_local_port(path)&.to_s || "-"
+    status = server_running?(path) ? "running (PID #{server_pid(path)})" : "-"
+    puts "%-30s %-20s %-6s %s" % [branch, File.basename(path), port, status]
   end
 end
 
@@ -712,18 +864,24 @@ USAGE = <<~USAGE
   Subcommands:
     prepare <id> [--pr|--issue] [--test-first]
                               Fetch GH info, create worktree, output JSON
-    harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--gemini]
-                              Find/create tmux window and launch Claude (or Gemini) via launcher script
+    harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--pi|--claude|--gemini]
+                              Find/create tmux window and launch Pi (default), Claude (--claude),
+                              or Gemini (--gemini) via launcher script; issue sessions launch in
+                              plan mode (pi: --plan via plan-mode extension, else --exclude-tools
+                              edit,write; claude: --permission-mode plan; gemini: --approval-mode plan)
     check-hill [number]       Wait for CI and report status for hill PRs
     cleanup <id>              Wait for CI, merge PR, and tear down worktree/window
     add [--parent <p>] <branch> [path]
-                              Create isolated worktree with setup;
+                              Create isolated worktree with .env.local + setup;
                               --parent records this worktree as a child of <p>
     down-children <parent>    Tear down all child worktrees recorded under <parent>
     cd [name]                 Print cd command (eval "$(bin/worktree cd [name])")
-    down [name]               Remove worktree
+    server [name]             Start dev server in background
+    logs [name]               Tail dev server log
+    stop [name]               Stop dev server (keeps worktree intact)
+    down [name]               Stop server and remove worktree
     handoff [id]              Gather PR and git context for session handoff
-    list                      Show all worktrees
+    list                      Show all worktrees with port and server status
     heal-poll <pr>            Poll CI; exit 0=green 1=failing 2=limit; write /tmp/heal-ci-state.json
     heal-reproduce <pr> <f:l> Run bin/test <f:l>; exit 0=pass 1=fail; update state.json
     heal-commit <pr> <f> <m>  Stage file, commit, push; increment attempt counter; exit 5 at limit
@@ -731,12 +889,15 @@ USAGE
 
 subcommand = ARGV.shift
 case subcommand
-when "prepare"        then cmd_prepare(ARGV)
-when "harness"        then cmd_harness(ARGV)
-when "check-hill"     then cmd_check_hill(ARGV)
-when "cleanup"        then cmd_cleanup(ARGV)
-when "add"            then cmd_add(ARGV)
-when "cd"             then cmd_cd(ARGV)
+when "prepare"    then cmd_prepare(ARGV)
+when "harness"    then cmd_harness(ARGV)
+when "check-hill" then cmd_check_hill(ARGV)
+when "cleanup"    then cmd_cleanup(ARGV)
+when "add"        then cmd_add(ARGV)
+when "cd"         then cmd_cd(ARGV)
+when "server"     then cmd_server(ARGV)
+when "logs"       then cmd_logs(ARGV)
+when "stop"       then cmd_stop(ARGV)
 when "down"           then cmd_down(ARGV)
 when "down-children"  then cmd_down_children(ARGV)
 when "handoff"        then cmd_handoff(ARGV)
