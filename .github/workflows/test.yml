@@ -1,15 +1,25 @@
 name: test
 
+# Draft PRs skip CI: pull_request jobs are guarded to run only when
+# github.event.pull_request.draft == false. Agents run local verification
+# before marking a PR ready; pushing the ready commit synchronizes and runs CI.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: Ruby ${{ matrix.ruby }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
