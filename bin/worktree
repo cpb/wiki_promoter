@@ -16,7 +16,26 @@ def git_root
 end
 
 def main_worktree_path
-  @main_worktree_path ||= File.expand_path("..", `git rev-parse --git-common-dir`.strip)
+  @main_worktree_path ||= begin
+    out, status = Open3.capture2("git rev-parse --path-format=absolute --git-common-dir", err: File::NULL)
+    common = out.strip
+    unless status.success? && !common.include?("\n")
+      # Older git (< 2.31) echoes the unknown flag to stdout instead of failing;
+      # fall back to the plain (cwd-relative) --git-common-dir form.
+      common = `git rev-parse --git-common-dir 2>/dev/null`.strip
+    end
+    File.expand_path("..", common)
+  end
+end
+
+# Worktrees live inside the main checkout so path-based tooling (project
+# attribution, git identity) sees them as the same project.
+WORKTREES_DIR = ".worktrees"
+
+def default_worktree_path(branch)
+  app_name = File.basename(main_worktree_path).gsub(/[^a-z0-9_-]/i, "_")
+  safe_branch = branch.gsub("/", "_")
+  File.join(main_worktree_path, WORKTREES_DIR, "#{app_name}_#{safe_branch}")
 end
 
 def slugify(text)
@@ -36,11 +55,20 @@ def check_tmux
   abort "ERROR: not inside tmux — run this from inside a tmux session" unless ENV["TMUX"]
 end
 
+def tmux_named_window_target(window_name)
+  out, _ = Open3.capture2("tmux list-windows -a -F '\#{session_name}:\#{window_index} \#{window_name}'")
+  out.lines.find { |l| l.split[1] == window_name }&.split&.first
+end
+
+def tmux_window_foreground_command(target)
+  out, = Open3.capture2("tmux display-message -p -t #{target.shellescape} '\#{pane_current_command}'")
+  out.strip
+end
+
 def tmux_window_target(wt_path, recorded_window)
   # Look for window by name first (authoritative)
   if recorded_window
-    out, _ = Open3.capture2("tmux list-windows -a -F '\#{session_name}:\#{window_index} \#{window_name}'")
-    target = out.lines.find { |l| l.split[1] == recorded_window }&.split&.first
+    target = tmux_named_window_target(recorded_window)
     return target if target
   end
 
@@ -88,6 +116,50 @@ def env_local_port(path)
   env_file = File.join(path, ".env.local")
   return nil unless File.exist?(env_file)
   File.read(env_file).match(/^PORT=(\d+)/)&.captures&.first&.to_i
+end
+
+# Session scaffolding written into every worktree (cmd_prepare, cmd_add), plus
+# the .worktrees/ directory itself. A repo rarely lists these in its committed
+# .gitignore, so sessions kept seeing them as untracked noise and had to reason
+# about them. Rather than relying on each repo, record them in the repo-local
+# exclude file (.git/info/exclude): not committed, lives in the common git dir
+# so every worktree of the repo shares it, and works in any repo.
+# `git check-ignore` is consulted first, so a repo (or a global excludes file)
+# that already ignores an entry is left untouched and nothing is ever appended
+# twice.
+SESSION_SCRATCH_FILES = %w[.worktree-session.json pr_context.md .env.local].freeze
+# The worktrees directory itself must be ignored before the first worktree is
+# added, otherwise the main checkout briefly shows it as untracked.
+WORKTREES_DIR_ENTRY = "#{WORKTREES_DIR}/".freeze
+INCLUDE_HEADER = "# cpb worktree session scaffolding (written by bin/worktree)".freeze
+
+def ensure_ignored(wt_path, entries)
+  Dir.chdir(wt_path) do
+    common_dir = File.expand_path(`git rev-parse --git-common-dir`.strip, wt_path)
+    missing = entries.reject do |entry|
+      system("git check-ignore -q --no-index #{entry.shellescape}", err: File::NULL)
+    end
+    return if missing.empty?
+
+    exclude = File.join(common_dir, "info", "exclude")
+    FileUtils.mkdir_p(File.dirname(exclude))
+    existing = File.exist?(exclude) ? File.read(exclude) : ""
+    File.open(exclude, "a") do |f|
+      if existing.empty?
+        f.puts INCLUDE_HEADER
+      else
+        f.puts unless existing.end_with?("\n")
+        f.puts "\n#{INCLUDE_HEADER}" unless existing.include?(INCLUDE_HEADER)
+      end
+      missing.each { |entry| f.puts entry }
+    end
+  end
+rescue StandardError => e
+  warn "  Warning: could not ignore session scaffolding in .git/info/exclude: #{e.message}"
+end
+
+def ensure_session_scratch_ignored(wt_path, entries = SESSION_SCRATCH_FILES)
+  ensure_ignored(wt_path, entries)
 end
 
 def load_session
@@ -255,11 +327,10 @@ def cmd_prepare(args)
   if wt
     wt_path = wt[:path]
   else
-    safe_branch = branch.gsub("/", "_")
-    app_name = File.basename(git_root).gsub(/[^a-z0-9_-]/i, "_")
-    wt_path = File.expand_path("../../#{app_name}_#{safe_branch}", main_worktree_path)
+    wt_path = default_worktree_path(branch)
     cmd_add([branch, wt_path])
   end
+  ensure_session_scratch_ignored(wt_path)
 
   # Resolve/Create tmux window
   target = tmux_window_target(wt_path, tmux_window)
@@ -279,7 +350,8 @@ def cmd_prepare(args)
     headRefName: branch,
     url: info["url"],
     test_first: test_first,
-    hill_ready: hill_ready
+    hill_ready: hill_ready,
+    execution_mode: type == "issue" ? "plan" : "execute"
   }
   File.write(File.join(wt_path, ".worktree-session.json"), JSON.pretty_generate(session))
   File.write(File.join(wt_path, "pr_context.md"), build_pr_context(type, info, test_first: test_first))
@@ -303,6 +375,62 @@ def pi_plan_mode_args
   end
 end
 
+PI_SHELL_COMMANDS = %w[zsh bash sh fish dash ksh tcsh csh -zsh -bash -sh -fish login].freeze
+PI_BOOT_TIMEOUT_SECONDS = 45
+
+def pi_pane_state(target)
+  capture, status = Open3.capture2("tmux capture-pane -t #{target.shellescape} -p")
+  return "dead" unless status.success?
+
+  foreground, = Open3.capture2("tmux display-message -p -t #{target.shellescape} '\#{pane_current_command}'")
+  return "no-agent" if PI_SHELL_COMMANDS.include?(foreground.strip) || foreground.strip.empty?
+  return "busy" if capture.match?(/Working/)
+  return "primed" if capture.match?(/↑\d/)
+
+  # Provider errors can leave a primed session without token counters. Any
+  # nonzero context percentage still proves that Pi accepted the prompt.
+  usage = capture.scan(/\b\d+(?:\.\d+)?%\//).last
+  return "unprimed" if usage == "0.0%/"
+  return "primed" if usage
+
+  "starting"
+end
+
+def wait_for_pi(target)
+  deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + PI_BOOT_TIMEOUT_SECONDS
+  loop do
+    state = pi_pane_state(target)
+    return state if %w[unprimed primed busy dead].include?(state)
+    return state if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
+
+    sleep 2
+  end
+end
+
+def prime_pi(target, prompt_file)
+  state = wait_for_pi(target)
+  if %w[primed busy].include?(state)
+    puts "→ Pi accepted its launch prompt (#{state}); no priming paste needed"
+    return
+  end
+  unless state == "unprimed"
+    abort "ERROR: Pi did not reach a primable state in #{target} (last: #{state}); inspect the pane and retry"
+  end
+
+  puts "→ Priming Pi with #{prompt_file}..."
+  system("tmux load-buffer #{prompt_file.shellescape}") || abort("ERROR: tmux load-buffer failed")
+  system("tmux paste-buffer -p -t #{target.shellescape}") || abort("ERROR: tmux paste-buffer failed")
+  sleep 1
+  system("tmux send-keys -t #{target.shellescape} Enter") || abort("ERROR: tmux send-keys failed")
+  sleep 5
+
+  state = pi_pane_state(target)
+  if %w[unprimed no-agent starting dead].include?(state)
+    abort "ERROR: Pi is #{state} after the priming paste; inspect #{target}"
+  end
+  puts "→ Pi is primed (#{state})"
+end
+
 def cmd_harness(args)
   check_tmux
 
@@ -322,6 +450,7 @@ def cmd_harness(args)
   use_gemini = args.delete("--gemini")
   args.delete("--pi") # pi is the default harness; flag accepted for explicitness
   fresh_window = args.delete("--fresh")
+  execute = args.delete("--execute")
 
   id = args.shift
 
@@ -346,7 +475,7 @@ def cmd_harness(args)
     id = session["number"] if session
   end
 
-  abort "Usage: bin/worktree harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--pi|--claude|--gemini]" unless session
+  abort "Usage: bin/worktree harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--execute] [--pi|--claude|--gemini]" unless session
 
   wt_path        = session["worktree_path"]
   tmux_target    = session["tmux_target"] || session["tmux_window"]
@@ -354,6 +483,17 @@ def cmd_harness(args)
   type           = session["type"]
   prompt_file    = prompt_file_arg || File.join(wt_path, "pr_context.md")
   window_name    = window_name_override || tmux_target
+  session_file   = File.join(wt_path, ".worktree-session.json")
+
+  if type == "issue"
+    session["execution_mode"] = "execute" if execute
+    session["execution_mode"] ||= "plan"
+    unless %w[plan execute].include?(session["execution_mode"])
+      abort "ERROR: invalid execution_mode in #{session_file}: #{session["execution_mode"]}"
+    end
+    File.write(session_file, JSON.pretty_generate(session))
+  end
+  plan_mode = type == "issue" && session["execution_mode"] == "plan"
 
   # --fresh: kill any existing window with this name before creating a new one
   if fresh_window
@@ -365,6 +505,14 @@ def cmd_harness(args)
     end
     sleep 0.2
     target = nil
+  elsif window_name_override
+    # An explicit name selects only that window. Never fall back to the
+    # worktree's active agent window: a handoff must not inject its launcher
+    # into the agent that is finishing the previous ticket.
+    target = tmux_named_window_target(window_name)
+    if target && !PI_SHELL_COMMANDS.include?(tmux_window_foreground_command(target))
+      abort "ERROR: tmux window '#{window_name}' is occupied (#{tmux_window_foreground_command(target)}); use --fresh or choose another --window name"
+    end
   else
     actual_target = tmux_window_target(wt_path, session["tmux_window"])
     target = actual_target || tmux_target
@@ -373,30 +521,33 @@ def cmd_harness(args)
   unless target && system("tmux has-session -t #{target.shellescape} 2>/dev/null")
     puts "→ Creating new tmux window '#{window_name}'..."
     system("tmux new-window -n #{window_name.shellescape} -c #{wt_path.shellescape}")
-    target = window_name
+    target = tmux_named_window_target(window_name) || window_name
   end
 
   # Write launcher script — avoids shell-quoting layers when passing prompt through tmux send-keys
   launcher = "/tmp/harness-#{remote_control}.sh"
   if use_claude
     cmd_str = "exec claude --remote-control #{Shellwords.escape(remote_control)}"
-    cmd_str += " --permission-mode plan" if type == "issue"
+    cmd_str += " --permission-mode plan" if plan_mode
     cmd_str += " \"$(< #{Shellwords.escape(prompt_file)})\""
   elsif use_gemini
     cmd_str = "exec gemini --skip-trust"
-    cmd_str += " --approval-mode plan" if type == "issue"
+    cmd_str += " --approval-mode plan" if plan_mode
     cmd_str += " --prompt-interactive \"$(< #{Shellwords.escape(prompt_file)})\""
   else
     # pi has no --remote-control flag; remote_control stays for claude launches.
-    cmd_str = "exec pi"
-    cmd_str += " #{pi_plan_mode_args}" if type == "issue"
+    # Bash does not inherit interactive shell functions. Permit an executable
+    # override and retain a direct pi launch as the default.
+    cmd_str = 'exec "${PI_LAUNCHER:-pi}"'
+    cmd_str += " #{pi_plan_mode_args}" if plan_mode
     cmd_str += " \"$(< #{Shellwords.escape(prompt_file)})\""
   end
   File.write(launcher, "#!/usr/bin/env bash\n#{cmd_str}\n")
   FileUtils.chmod(0755, launcher)
 
   puts "→ Launching in tmux window '#{target}' via #{launcher}"
-  system("tmux send-keys -t #{target.shellescape} #{"bash #{launcher}".shellescape} Enter")
+  system("tmux send-keys -t #{target.shellescape} #{"bash #{launcher}".shellescape} Enter") || abort("ERROR: tmux send-keys failed")
+  prime_pi(target, prompt_file) unless use_claude || use_gemini
 end
 
 def cmd_check_hill(args)
@@ -495,9 +646,16 @@ def cmd_add(args)
   branch = args.shift
   abort "Usage: bin/worktree add [--parent <branch>] <branch> [path]" unless branch
 
-  app_name = File.basename(git_root).gsub(/[^a-z0-9_-]/i, "_")
-  wt_path = args.shift || File.expand_path("../../#{app_name}_#{branch}", main_worktree_path)
+  wt_path = args.shift || default_worktree_path(branch)
   wt_path = File.expand_path(wt_path)
+  if File.exist?(wt_path)
+    abort "ERROR: worktree path already exists: #{wt_path} (another branch may sanitize to the same path)"
+  end
+
+  # Ignore .worktrees/ (and create the parent, if needed) before git adds a
+  # worktree, so the main checkout is never dirty mid-run.
+  FileUtils.mkdir_p(File.dirname(wt_path))
+  ensure_session_scratch_ignored(main_worktree_path, [WORKTREES_DIR_ENTRY])
 
   port = next_free_port
 
@@ -514,6 +672,7 @@ def cmd_add(args)
 
   puts "→ #{git_cmd.join(" ")}"
   system(*git_cmd) || abort("git worktree add failed")
+  ensure_session_scratch_ignored(wt_path)
 
   env_local = File.join(wt_path, ".env.local")
   File.write(env_local, "PORT=#{port}\n")
@@ -662,6 +821,9 @@ def cmd_down(args)
   pid_file = File.join(wt_path, SERVER_PID)
   File.delete(pid_file) if File.exist?(pid_file)
 
+  wt_parent = File.dirname(wt_path)
+  nested_parent = wt_parent == File.join(main_worktree_path, WORKTREES_DIR)
+
   puts "→ git worktree remove #{wt_path}"
   out, err, status = Open3.capture3("git -C #{git_root.shellescape} worktree remove --force #{wt_path.shellescape}")
   unless status.success?
@@ -671,6 +833,15 @@ def cmd_down(args)
   end
 
   system("git -C #{git_root.shellescape} worktree prune")
+  # Keep the tree tidy: drop .worktrees/ once the last worktree is gone
+  # (rmdir only removes an empty directory).
+  if nested_parent && Dir.exist?(wt_parent) && Dir.empty?(wt_parent)
+    begin
+      Dir.rmdir(wt_parent)
+    rescue SystemCallError
+      nil
+    end
+  end
   puts "Worktree '#{name}' removed."
 end
 
@@ -864,15 +1035,18 @@ USAGE = <<~USAGE
   Subcommands:
     prepare <id> [--pr|--issue] [--test-first]
                               Fetch GH info, create worktree, output JSON
-    harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--pi|--claude|--gemini]
+    harness [id] [--prompt-file <path>] [--window <name>] [--fresh] [--execute] [--pi|--claude|--gemini]
                               Find/create tmux window and launch Pi (default), Claude (--claude),
                               or Gemini (--gemini) via launcher script; issue sessions launch in
-                              plan mode (pi: --plan via plan-mode extension, else --exclude-tools
-                              edit,write; claude: --permission-mode plan; gemini: --approval-mode plan)
+                              plan mode by default (pi: --plan via plan-mode extension, else
+                              --exclude-tools edit,write; claude: --permission-mode plan; gemini:
+                              --approval-mode plan); --execute suppresses plan mode and persists the
+                              execution mode for crash recovery
     check-hill [number]       Wait for CI and report status for hill PRs
     cleanup <id>              Wait for CI, merge PR, and tear down worktree/window
     add [--parent <p>] <branch> [path]
-                              Create isolated worktree with .env.local + setup;
+                              Create isolated worktree with .env.local + setup
+                              (default path: <main>/.worktrees/<app>_<branch>);
                               --parent records this worktree as a child of <p>
     down-children <parent>    Tear down all child worktrees recorded under <parent>
     cd [name]                 Print cd command (eval "$(bin/worktree cd [name])")
